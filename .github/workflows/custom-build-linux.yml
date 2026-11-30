@@ -396,8 +396,21 @@ jobs:
           # start build
           pushd /workspace
           export VCPKG_ROOT=/opt/artifacts/vcpkg
+          # Trust only the expected checkout mounted from this runner.
+          git config --global --add safe.directory /workspace/third_party/libdrmtap
           # use the .so built on the runner; build.py checks it is the pinned checkout
           export DRMTAP_PREBUILT_DIR=/workspace/third_party/libdrmtap/build-pkg
+          # Exercise the actual packaging pin guard before expensive compilation.
+          python3 - <<'PY'
+          import importlib.util, sys
+          sys.argv = ["build.py"]
+          spec = importlib.util.spec_from_file_location("b", "build.py")
+          b = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(b)
+          b._validate_libdrmtap_pin()
+          assert b._prebuilt_dir_is_the_pinned_checkout(__import__('os').environ['DRMTAP_PREBUILT_DIR'])
+          print("libdrmtap pinned checkout validated inside container")
+          PY
           if [[ "${{ matrix.job.arch }}" == "aarch64" ]]; then
             export JOBS="--jobs 3"
           else
