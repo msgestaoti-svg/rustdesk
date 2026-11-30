@@ -53,7 +53,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-venv fakeroot libarchive-tools libfuse2 patchelf squashfs-tools desktop-file-utils ubuntu-keyring
+          sudo apt-get install -y --no-install-recommends python3-venv fakeroot libarchive-tools libfuse2 patchelf squashfs-tools desktop-file-utils ubuntu-keyring librsvg2-bin
           python3 -m venv "$RUNNER_TEMP/builder-venv"
           git clone https://github.com/rustdesk-org/appimage-builder.git "$RUNNER_TEMP/builder-src"
           git -C "$RUNNER_TEMP/builder-src" checkout --detach 4ea36c95c6f3e29ff3c35807c1651ba353302f21
@@ -107,12 +107,18 @@ jobs:
         working-directory: appimage
         run: |
           set -euo pipefail
+          test -f AppDir/rustdesk.svg
+          rsvg-convert -w 256 -h 256 AppDir/rustdesk.svg -o AppDir/rustdesk.png
+          rm -f AppDir/.DirIcon
+          ln -s rustdesk.png AppDir/.DirIcon
+          test -s AppDir/.DirIcon
           mkdir -p ../release-files
           out="../release-files/$BRAND-suporte-remoto-1.5.3-x86_64.AppImage"
           ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$RUNNER_TEMP/tools/appimagetool" --no-appstream --runtime-file "$RUNNER_TEMP/tools/runtime-x86_64" AppDir "$out"
           test -s "$out"
           chmod +x "$out"
           "$out" --appimage-extract >/dev/null
+          cmp squashfs-root/.DirIcon AppDir/rustdesk.png
           cmp squashfs-root/usr/share/rustdesk/rustdesk AppDir/usr/share/rustdesk/rustdesk
           cmp squashfs-root/usr/share/rustdesk/lib/librustdesk.so AppDir/usr/share/rustdesk/lib/librustdesk.so
           cp "$RUNNER_TEMP/"{tool-provenance,python-dependencies}.txt ../release-files/
