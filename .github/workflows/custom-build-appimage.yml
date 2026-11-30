@@ -1,0 +1,124 @@
+name: Suporte Remoto - AppImage AMD64
+on:
+  workflow_dispatch:
+    inputs:
+      brand:
+        description: Identidade
+        type: choice
+        options: [ms, csa]
+        default: ms
+      run_id:
+        description: ID da compilacao DEB aprovada
+        type: string
+        default: '46413390845'
+        required: true
+      deb_sha256:
+        description: SHA256 do DEB aprovado
+        type: string
+        default: '7d526fc561a5120aa531e6516af79b48b123d88cd5bcedf3f8321ba347ab2006'
+        required: true
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    env:
+      BRAND: ${{ inputs.brand }}
+      RUN_ID: ${{ inputs.run_id }}
+      DEB_SHA: ${{ inputs.deb_sha256 }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: fbb26de36d7cfada692d2d27501b9e1090d431d3
+          persist-credentials: false
+      - name: Download and verify approved DEB
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$BRAND" =~ ^(ms|csa)$ && "$RUN_ID" =~ ^[0-9]+$ && "$DEB_SHA" =~ ^[a-f0-9]{64}$ ]]
+          mkdir -p input
+          gh run download "$RUN_ID" --name "$BRAND-linux-amd64" --dir input
+          deb="$BRAND-suporte-remoto-1.5.3-amd64.deb"
+          printf '%s  %s\n' "$DEB_SHA" "input/$deb" | sha256sum -c -
+          [[ $(dpkg-deb -f "input/$deb" Package) == rustdesk ]]
+          [[ $(dpkg-deb -f "input/$deb" Version) == 1.5.3 ]]
+          [[ $(dpkg-deb -f "input/$deb" Architecture) == amd64 ]]
+          cp "input/$deb" appimage/rustdesk.deb
+      - name: Install packaging dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-venv fakeroot libarchive-tools libfuse2 patchelf squashfs-tools desktop-file-utils ubuntu-keyring
+          python3 -m venv "$RUNNER_TEMP/builder-venv"
+          git clone https://github.com/rustdesk-org/appimage-builder.git "$RUNNER_TEMP/builder-src"
+          git -C "$RUNNER_TEMP/builder-src" checkout --detach 4ea36c95c6f3e29ff3c35807c1651ba353302f21
+          "$RUNNER_TEMP/builder-venv/bin/pip" install 'setuptools_scm<10'
+          "$RUNNER_TEMP/builder-venv/bin/pip" install "$RUNNER_TEMP/builder-src"
+          "$RUNNER_TEMP/builder-venv/bin/pip" freeze > "$RUNNER_TEMP/python-dependencies.txt"
+      - name: Prepare authenticated recipe and custom AppRun
+        working-directory: appimage
+        shell: bash
+        run: |
+          set -euo pipefail
+          python="$RUNNER_TEMP/builder-venv/bin/python"
+          "$python" - <<'PY'
+          import os, yaml
+          from pathlib import Path
+          p = Path('AppImageBuilder-x86_64.yml')
+          r = yaml.safe_load(p.read_text())
+          r['script'] = ['mkdir AppDir', 'dpkg-deb -x rustdesk.deb AppDir', 'rm -rf AppDir/usr/share/applications']
+          a = r['AppDir']
+          a['app_info']['name'] = os.environ['BRAND'].upper() + ' - Suporte Remoto'
+          a['apt']['allow_unauthenticated'] = False
+          for s in a['apt']['sources']:
+              s['sourceline'] = s['sourceline'].replace('deb http://', 'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://', 1)
+          r['AppImage'].pop('update-information', None)
+          Path('custom-recipe.yml').write_text(yaml.safe_dump(r, sort_keys=False))
+          PY
+          bash ./build-apprun.sh x86_64
+          "$RUNNER_TEMP/builder-venv/bin/appimage-builder" --skip-tests --skip-appimage --recipe custom-recipe.yml
+          cmp AppDir/AppRun appimage-build/AppRun/v2.0.0/AppRun-Release-x86_64
+          test -x AppDir/usr/share/rustdesk/rustdesk
+      - name: Fetch packaging tools with release asset digest verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tools"
+          fetch() {
+            local repo="$1" release="$2" name="$3" dest="$4" meta digest url
+            meta=$(gh api "repos/$repo/releases/$release" --jq ".assets[] | select(.name == \"$name\") | {digest,browser_download_url,id}")
+            digest=$(jq -er '.digest' <<< "$meta")
+            url=$(jq -er '.browser_download_url' <<< "$meta")
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' "$url" -o "$dest"
+            printf '%s  %s\n' "${digest#sha256:}" "$dest" | sha256sum -c -
+            printf '%s %s %s\n' "$repo" "$name" "$meta" >> "$RUNNER_TEMP/tool-provenance.txt"
+          }
+          fetch AppImage/appimagetool latest appimagetool-x86_64.AppImage "$RUNNER_TEMP/tools/appimagetool"
+          fetch AppImage/type2-runtime tags/continuous runtime-x86_64 "$RUNNER_TEMP/tools/runtime-x86_64"
+          chmod 700 "$RUNNER_TEMP/tools/appimagetool"
+      - name: Create and inspect AppImage
+        shell: bash
+        working-directory: appimage
+        run: |
+          set -euo pipefail
+          mkdir -p ../release-files
+          out="../release-files/$BRAND-suporte-remoto-1.5.3-x86_64.AppImage"
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$RUNNER_TEMP/tools/appimagetool" --no-appstream --runtime-file "$RUNNER_TEMP/tools/runtime-x86_64" AppDir "$out"
+          test -s "$out"
+          chmod +x "$out"
+          "$out" --appimage-extract >/dev/null
+          cmp squashfs-root/usr/share/rustdesk/rustdesk AppDir/usr/share/rustdesk/rustdesk
+          cmp squashfs-root/usr/share/rustdesk/lib/librustdesk.so AppDir/usr/share/rustdesk/lib/librustdesk.so
+          cp "$RUNNER_TEMP/"{tool-provenance,python-dependencies}.txt ../release-files/
+          (cd ../release-files && sha256sum *.AppImage > SHA256SUMS)
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: ${{ inputs.brand }}-appimage-amd64-test
+          path: release-files/
+          if-no-files-found: error
